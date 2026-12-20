@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import random
@@ -21,12 +22,13 @@ load_dotenv()
 TELNYX_API_KEY = os.getenv("TELNYX_API_KEY", "")
 TELNYX_BASE_URL = "https://api.telnyx.com/v2"
 FIREBASE_CRED_PATH = os.getenv("FIREBASE_CRED_PATH", "serviceAccountKey.json")
+FIREBASE_CRED_JSON = os.getenv("FIREBASE_CRED_JSON", "")
 
 # Telnyx US pay-as-you-go reference rates (per minute)
 RATE_SIP_INBOUND = 0.0032
 RATE_PSTN_TWO_LEG = 0.0082  # $0.0032 inbound + $0.0050 outbound
 
-app = FastAPI(title="CallFlow Telnyx + Firebase Webhook Engine", version="1.0.0")
+app = FastAPI(title="CallFlow Telnyx + Firebase Webhook Engine", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,19 +46,22 @@ def get_firestore():
     if db is not None:
         return db
     if not firebase_admin._apps:
-        if not os.path.exists(FIREBASE_CRED_PATH):
+        if FIREBASE_CRED_JSON.strip():
+            cred_dict = json.loads(FIREBASE_CRED_JSON)
+            cred = credentials.Certificate(cred_dict)
+        elif os.path.exists(FIREBASE_CRED_PATH):
+            cred = credentials.Certificate(FIREBASE_CRED_PATH)
+        else:
             raise RuntimeError(
-                f"Firebase service account key not found at '{FIREBASE_CRED_PATH}'. "
-                "Download it from Firebase Console -> Project Settings -> Service Accounts."
+                "Missing Firebase credentials. Set FIREBASE_CRED_JSON environment variable on Vercel "
+                "or place serviceAccountKey.json locally."
             )
-        cred = credentials.Certificate(FIREBASE_CRED_PATH)
         firebase_admin.initialize_app(cred)
     db = firestore.client()
     return db
 
 
 def normalize_phone(num: str) -> str:
-    """Strip formatting so '+1 (844) 555-0120' matches '+18445550120'."""
     digits = re.sub(r"\D", "", num or "")
     if len(digits) == 10:
         return "+1" + digits
@@ -64,7 +69,6 @@ def normalize_phone(num: str) -> str:
 
 
 async def telnyx_action(call_control_id: str, action: str, payload: dict):
-    """Send a Telnyx Call Control v2 command (skipped in $0 local test mode)."""
     if not TELNYX_API_KEY:
         return {"simulated": True, "action": action, "payload": payload}
     url = f"{TELNYX_BASE_URL}/calls/{call_control_id}/actions/{action}"
@@ -139,18 +143,29 @@ class TestCallPayload(BaseModel):
     record: bool = True
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "CallFlow Telnyx + Firebase Webhook Engine",
+        "status": "running",
+        "docs": "/docs",
+        "health": "/health",
+        "webhook": "/webhooks/telnyx",
+    }
+
+
 @app.get("/health")
 def health():
     return {
         "status": "ok",
         "project": "callflow-56192",
+        "firebase_env_set": bool(FIREBASE_CRED_JSON.strip()),
         "telnyx_configured": bool(TELNYX_API_KEY),
     }
 
 
 @app.post("/test/simulate-call")
 async def test_simulate_call(req: TestCallPayload):
-    """Test Python -> Firestore -> CallFlow Dashboard sync at $0 cost."""
     fs = get_firestore()
     cmp_doc = fs.collection("campaigns").document(req.campaign_id).get()
     if not cmp_doc.exists:
@@ -203,7 +218,6 @@ async def test_simulate_call(req: TestCallPayload):
 
 @app.post("/webhooks/telnyx")
 async def telnyx_webhook(request: Request):
-    """Live Telnyx Call Control v2 webhook synced directly with Firestore."""
     fs = get_firestore()
     body = await request.json()
     data = body.get("data", {})
@@ -216,7 +230,6 @@ async def telnyx_webhook(request: Request):
 
     log_ref = fs.collection("call_logs").document(ccid)
 
-    # 1. Incoming call hits your Telnyx DID
     if event_type == "call.initiated" and payload.get("direction") == "incoming":
         to_did = payload.get("to", "")
         caller_id = payload.get("from", "Unknown")
@@ -259,7 +272,6 @@ async def telnyx_webhook(request: Request):
         )
         return {"handled": "call.initiated"}
 
-    # 2. Caller presses IVR key (1, 2, 3...)
     if event_type == "call.gather.ended":
         digit = str(payload.get("digits", ""))
         snap = log_ref.get()
@@ -299,7 +311,6 @@ async def telnyx_webhook(request: Request):
         await telnyx_action(ccid, "transfer", {"to": buyer["dest"]})
         return {"handled": "transferred", "buyer": buyer["name"]}
 
-    # 3. Call recording ready
     if event_type == "call.recording.saved":
         urls = payload.get("recording_urls", {})
         rec_url = urls.get("mp3") or urls.get("wav")
@@ -307,7 +318,6 @@ async def telnyx_webhook(request: Request):
             log_ref.update({"recorded": True, "recordingUrl": rec_url})
         return {"handled": "recording_saved"}
 
-    # 4. Call ended -> calculate payout & telecom cost
     if event_type == "call.hangup":
         snap = log_ref.get()
         if not snap.exists:
